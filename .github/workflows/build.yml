@@ -32,6 +32,7 @@ jobs:
       domain_admin:     ${{ steps.dom.outputs.DOMAIN_ADMIN }}
       domain_pgadmin:   ${{ steps.dom.outputs.DOMAIN_PGADMIN }}
       db_mode:          ${{ steps.dbmode.outputs.DB_MODE }}
+      data_volume:      ${{ steps.cfg.outputs.DATA_VOLUME }}
       sha:              ${{ steps.p.outputs.sha }}
     steps:
       - name: Security gate (dispatch auth + branch allowlist)
@@ -110,6 +111,7 @@ jobs:
           DOMAIN_PROD=""
           DOMAIN_ADMIN=""
           DOMAIN_PGADMIN=""
+          DATA_VOLUME=""
           if [ -f ".cicd-config.yml" ]; then
             get_val(){ grep -E "^$1:" .cicd-config.yml | head -1 | awk -F': *' '{print $2}' | tr -d "\"'"; }
             SLUG="$(get_val slug || echo "$SLUG")"
@@ -119,7 +121,13 @@ jobs:
             DOMAIN_ADMIN="$(printf '%s\n' "$DOM_BLOCK" | awk '/admin:/{print $2}' | tr -d "\"'")"
             PGADMIN_SUB="$(get_val pgadmin_subdomain || true)"
             [ -n "$PGADMIN_SUB" ] && DOMAIN_PGADMIN="${PGADMIN_SUB}.${DOMAIN_PROD}"
+            # Optional: container path to persist on the host at /opt/sites/<slug>/data
+            DATA_VOLUME="$(get_val data_volume || true)"
+            if [ -n "$DATA_VOLUME" ] && ! printf '%s' "$DATA_VOLUME" | grep -Eq '^/[A-Za-z0-9._/-]+$'; then
+              echo "❌ data_volume must be an absolute container path"; exit 1
+            fi
           fi
+          echo "DATA_VOLUME=$DATA_VOLUME" >> $GITHUB_OUTPUT
           echo "SLUG=$SLUG" >> $GITHUB_OUTPUT
           echo "PORT=$PORT" >> $GITHUB_OUTPUT
           echo "DOMAIN_PROD_RAW=$DOMAIN_PROD" >> $GITHUB_OUTPUT
@@ -963,6 +971,7 @@ jobs:
           PGADMIN_EMAIL: ${{ env.PGADMIN_EMAIL }}
           PGADMIN_PASSWORD: ${{ env.PGADMIN_PASSWORD }}
           DB_MODE: ${{ needs.detect.outputs.db_mode }}
+          DATA_VOLUME: ${{ needs.detect.outputs.data_volume }}
         with:
           host: ${{ secrets.HZ_HOST }}
           username: ${{ secrets.HZ_USER || 'root' }}
@@ -970,7 +979,7 @@ jobs:
           port: 22
           timeout: 60s
           command_timeout: 25m
-          envs: SLUG,PORT,DOMAIN,ADMIN_DOMAIN,PGADMIN_HOST,IMAGE_REF,SITE_ENV,GHCR_USER,GHCR_TOKEN,CF_DNS_API_TOKEN,PGADMIN_EMAIL,PGADMIN_PASSWORD,DB_MODE
+          envs: SLUG,PORT,DOMAIN,ADMIN_DOMAIN,PGADMIN_HOST,IMAGE_REF,SITE_ENV,GHCR_USER,GHCR_TOKEN,CF_DNS_API_TOKEN,PGADMIN_EMAIL,PGADMIN_PASSWORD,DB_MODE,DATA_VOLUME
           script: |
             set -euo pipefail
 
@@ -1303,6 +1312,7 @@ jobs:
                   - /var/tmp
                 env_file:
                   - app.env
+                # __DATA_VOL__
                 labels:
                   - 'traefik.enable=true'
                   - 'traefik.docker.network=proxy'
@@ -1385,6 +1395,15 @@ jobs:
                 echo "  ${DB_NET}: { external: true, name: ${DB_NET} }"
               fi
             } >> docker-compose.yml.tpl
+
+            # ✅ Optional persistent data dir (.cicd-config.yml -> data_volume)
+            if [ -n "${DATA_VOLUME:-}" ]; then
+              mkdir -p "${SITE_DIR}/data"
+              chown 1000:1000 "${SITE_DIR}/data"   # node user in node:* images
+              sed -i "s|^[[:space:]]*# __DATA_VOL__[[:space:]]*$|    volumes:\n      - ./data:${DATA_VOLUME}|" docker-compose.yml.tpl
+            else
+              sed -i '/^[[:space:]]*# __DATA_VOL__[[:space:]]*$/d' docker-compose.yml.tpl
+            fi
 
             export IMAGE_REF SLUG_SAFE DOMAIN ADMIN_DOMAIN PORT DB_NET
             if ! command -v envsubst >/dev/null 2>&1; then
