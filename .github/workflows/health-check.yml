@@ -1,0 +1,278 @@
+name: Health check
+
+# Polls each site's /api/health, builds a report, and emails it.
+#
+# Lives here rather than in the site repos so the Resend key is held once
+# instead of copied into every client repo — awc-create is a personal GitHub
+# account, so there are no org-level secrets to share.
+#
+# Delivery goes through Resend from the agency's own domain, NOT a client's
+# SMTP. That matters: a client's email is one of the things being checked, so
+# a report sent that way would go silent in exactly the case it exists for.
+#
+# The check runs here rather than on the server for the same class of reason —
+# a monitor inside the thing it monitors can't report that thing being down.
+#
+# Behaviour per site:
+#   healthy   → run summary only, closes any open alert issue, no email
+#   unhealthy → emails the recipients, opens/updates an issue HERE, fails
+#
+# ── Adding a site ──────────────────────────────────────────────────────────
+# Add one line to the matrix below. The site needs a /api/health endpoint
+# returning 200 when well and 503 when not. Sites without one can still be
+# monitored — they just report up/down rather than which dependency broke.
+#
+# ── Secrets required on THIS repo ──────────────────────────────────────────
+#   RESEND_API_KEY     from resend.com
+#   ALERT_FROM         verified Resend sender on the agency domain,
+#                      e.g. alerts@adaptiveworks.example
+#   ALERT_RECIPIENTS   comma-separated fallback list, used by any site with
+#                      no list of its own
+#   HEALTH_CHECK_KEY   optional; matches the site's own HEALTH_CHECK_KEY env
+#                      var and unlocks full error detail in the response
+#
+# Per-site recipients (optional, overrides the fallback):
+#   ALERT_RECIPIENTS__ESSENTIAAGENCY   "you@agency.com,alex@essentiaagency.co.uk"
+#   ALERT_RECIPIENTS__MADAAIRCON       "you@agency.com,someone@mada.co.uk"
+#
+# Name it after the site's `key` in the matrix. A client only ever hears
+# about their own site; the fallback catches sites you haven't set up yet.
+#
+# It degrades rather than breaks: without Resend the GitHub issue alone
+# carries the alert, and without the key you get terse error codes.
+#
+# Cost: under a minute per site per run. Every 6 hours is ~36 min/month of the
+# 2,000 free, per site. Change to '0 * * * *' for hourly.
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'Only check this site (blank = all)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        site:
+          - name: essentiaagency
+            key: ESSENTIAAGENCY
+            url: https://essentiaagency.co.uk/api/health
+          # - name: madaaircon
+          #   key: MADAAIRCON
+          #   url: https://madaaircon.co.uk/api/health
+          #
+          # `key` is the uppercased, hyphen-stripped repo name — the same
+          # derivation build.yml uses for SITE_ENV__*. It selects that site's
+          # recipient list: ALERT_RECIPIENTS__<KEY>.
+
+    steps:
+      - name: Skip sites not requested
+        id: gate
+        run: |
+          WANTED="${{ github.event.inputs.site }}"
+          if [ -n "$WANTED" ] && [ "$WANTED" != "${{ matrix.site.name }}" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping ${{ matrix.site.name }}"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Poll the health endpoint
+        if: steps.gate.outputs.run == 'true'
+        id: poll
+        env:
+          HEALTH_URL: ${{ matrix.site.url }}
+          HEALTH_CHECK_KEY: ${{ secrets.HEALTH_CHECK_KEY }}
+        run: |
+          set -uo pipefail
+
+          # Retry once — a single failed poll is more often a blip than an
+          # outage, and a monitor that cries wolf gets muted.
+          for attempt in 1 2; do
+            RAW="$(curl -sS --max-time 30 -w $'\n%{http_code}' \
+              -H "x-health-key: ${HEALTH_CHECK_KEY:-}" "$HEALTH_URL" || true)"
+            CODE="$(printf '%s' "$RAW" | tail -n1)"
+            BODY="$(printf '%s' "$RAW" | sed '$d')"
+
+            echo "attempt $attempt → HTTP ${CODE:-none}"
+            [ "$CODE" = "200" ] && break
+            [ "$attempt" = "1" ] && sleep 20
+          done
+
+          DB="$(printf '%s' "$BODY"   | jq -r '.checks.db.ok   // "unknown"' 2>/dev/null || echo unknown)"
+          SMTP="$(printf '%s' "$BODY" | jq -r '.checks.smtp.ok // "unknown"' 2>/dev/null || echo unknown)"
+          SMTP_ERR="$(printf '%s' "$BODY" | jq -r '.checks.smtp.error  // ""' 2>/dev/null || echo "")"
+          SMTP_DET="$(printf '%s' "$BODY" | jq -r '.checks.smtp.detail // ""' 2>/dev/null || echo "")"
+          DB_DET="$(printf '%s' "$BODY"   | jq -r '.checks.db.detail   // ""' 2>/dev/null || echo "")"
+
+          {
+            echo "code=${CODE:-none}"
+            echo "db=$DB"
+            echo "smtp=$SMTP"
+            echo "smtp_err=$SMTP_ERR"
+            echo "smtp_detail=$SMTP_DET"
+            echo "db_detail=$DB_DET"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build the report
+        if: steps.gate.outputs.run == 'true'
+        id: report
+        env:
+          SITE: ${{ matrix.site.name }}
+          HEALTH_URL: ${{ matrix.site.url }}
+          CODE: ${{ steps.poll.outputs.code }}
+          DB: ${{ steps.poll.outputs.db }}
+          SMTP: ${{ steps.poll.outputs.smtp }}
+          SMTP_ERR: ${{ steps.poll.outputs.smtp_err }}
+          SMTP_DET: ${{ steps.poll.outputs.smtp_detail }}
+          DB_DET: ${{ steps.poll.outputs.db_detail }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+
+          tick() { [ "$1" = "true" ] && echo "✅ ok" || echo "❌ failing"; }
+
+          {
+            echo "## $SITE — health check"
+            echo ""
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Site responding | $([ "$CODE" = "200" ] && echo '✅ 200' || echo "❌ ${CODE}") |"
+            echo "| Database | $(tick "$DB") |"
+            echo "| Email (SMTP login) | $(tick "$SMTP")${SMTP_ERR:+ \`$SMTP_ERR\`} |"
+            echo ""
+            echo "Checked \`$HEALTH_URL\` at $(date -u '+%Y-%m-%d %H:%M UTC')."
+          } > report.md
+
+          if [ -n "$SMTP_DET" ] || [ -n "$DB_DET" ]; then
+            {
+              echo ""
+              echo "### Detail"
+              echo ""
+              [ -n "$DB_DET" ]   && echo "- **Database:** \`$DB_DET\`"
+              [ -n "$SMTP_DET" ] && echo "- **SMTP:** \`$SMTP_DET\`"
+            } >> report.md
+          fi
+
+          if [ "$SMTP" != "true" ]; then
+            {
+              echo ""
+              echo "### What to do"
+              echo ""
+              if [ "$SMTP_ERR" = "EAUTH" ]; then
+                echo "\`EAUTH\` means the mail app password is wrong or has been revoked."
+                echo ""
+                echo "1. Generate a new app password on the sending account"
+                echo "2. Update \`SMTP_PASS\` inside \`SITE_ENV__$(printf '%s' "$SITE" | tr '[:lower:]-' '[:upper:]_')\` on this repo"
+                echo "3. Re-run **Trigger CI/CD Deployment** with \`override_branch: main-hetz\`"
+                echo "4. Submit a test form, then re-run this check"
+              elif [ "$SMTP_ERR" = "not-configured" ]; then
+                echo "SMTP_PASS never reached the container — check the SITE_ENV secret, then redeploy."
+              else
+                echo "SMTP failed with \`$SMTP_ERR\`. \`ETIMEDOUT\` is a blocked port rather than a credentials problem."
+              fi
+            } >> report.md
+          fi
+
+          echo "" >> report.md
+          echo "[Full run]($RUN_URL)" >> report.md
+
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "healthy=$([ "$CODE" = "200" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Email the report
+        if: steps.gate.outputs.run == 'true' && steps.report.outputs.healthy != 'true'
+        env:
+          SITE: ${{ matrix.site.name }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          ALERT_FROM: ${{ secrets.ALERT_FROM }}
+          # Per-site recipients, falling back to the shared list. So Essentia
+          # alerts can reach Alex without every client hearing about every
+          # other client's outages.
+          ALERT_RECIPIENTS: >-
+            ${{ secrets[format('ALERT_RECIPIENTS__{0}', matrix.site.key)]
+                || secrets.ALERT_RECIPIENTS }}
+        run: |
+          set -uo pipefail
+
+          if [ -z "${RESEND_API_KEY:-}" ] || [ -z "${ALERT_RECIPIENTS:-}" ] || [ -z "${ALERT_FROM:-}" ]; then
+            echo "::warning::Resend not configured — the GitHub issue is the only alert."
+            exit 0
+          fi
+
+          # Recipients live in a secret rather than this file, so addresses
+          # aren't committed and can change without a code change.
+          TO_JSON="$(printf '%s' "$ALERT_RECIPIENTS" | jq -R 'split(",") | map(ltrimstr(" ") | rtrimstr(" "))')"
+
+          # --rawfile keeps the report literal; nothing is interpolated into JSON.
+          PAYLOAD="$(jq -n \
+            --argjson to "$TO_JSON" \
+            --arg from "$ALERT_FROM" \
+            --arg subject "🔴 $SITE: forms may not be working" \
+            --rawfile text report.md \
+            '{from: $from, to: $to, subject: $subject, text: $text}')"
+
+          STATUS="$(printf '%s' "$PAYLOAD" | curl -sS -o resend.out -w '%{http_code}' \
+            -X POST https://api.resend.com/emails \
+            -H "Authorization: Bearer $RESEND_API_KEY" \
+            -H "Content-Type: application/json" \
+            --data-binary @- || true)"
+
+          if [ "$STATUS" = "200" ]; then
+            echo "✅ Report emailed"
+          else
+            # Don't fail the run — the GitHub issue still gets through.
+            echo "::warning::Resend returned $STATUS"
+            cat resend.out || true
+          fi
+
+      - name: Open or update the alert issue
+        if: steps.gate.outputs.run == 'true' && steps.report.outputs.healthy != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALERT_TITLE: '🔴 Health check failing: ${{ matrix.site.name }}'
+        run: |
+          set -euo pipefail
+
+          EXISTING="$(gh issue list --state open --search "$ALERT_TITLE in:title" \
+            --json number --jq '.[0].number // empty')"
+
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body-file report.md
+            echo "Commented on #$EXISTING"
+          else
+            gh issue create --title "$ALERT_TITLE" --body-file report.md
+          fi
+
+      - name: Close the alert issue once healthy again
+        if: steps.gate.outputs.run == 'true' && steps.report.outputs.healthy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALERT_TITLE: '🔴 Health check failing: ${{ matrix.site.name }}'
+        run: |
+          set -euo pipefail
+
+          EXISTING="$(gh issue list --state open --search "$ALERT_TITLE in:title" \
+            --json number --jq '.[0].number // empty')"
+
+          if [ -n "$EXISTING" ]; then
+            gh issue close "$EXISTING" --comment "✅ Recovered — all checks passing again."
+            echo "Closed #$EXISTING"
+          else
+            echo "Healthy, nothing to close."
+          fi
+
+      - name: Fail the run when unhealthy
+        if: steps.gate.outputs.run == 'true' && steps.report.outputs.healthy != 'true'
+        run: exit 1
