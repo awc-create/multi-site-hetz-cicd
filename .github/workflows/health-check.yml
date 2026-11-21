@@ -61,6 +61,11 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      # This workflow never checks the repo out, so `gh` has no git remote to
+      # infer the target from — without this it fails with "not a git
+      # repository". Cheaper than adding actions/checkout just to satisfy it.
+      GH_REPO: ${{ github.repository }}
     strategy:
       fail-fast: false
       matrix:
