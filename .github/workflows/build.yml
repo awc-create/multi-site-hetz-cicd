@@ -765,6 +765,22 @@ jobs:
             [ -n "$PGADMIN_PASSWORD" ] || { echo "❌ PGADMIN_PASSWORD missing in SITE_ENV"; exit 1; }
             echo "PGADMIN_EMAIL=$PGADMIN_EMAIL"       >> $GITHUB_ENV
             echo "PGADMIN_PASSWORD=$PGADMIN_PASSWORD" >> $GITHUB_ENV
+
+            # Optional HTTP Basic layer in front of pgAdmin. Generate with:
+            #   htpasswd -nbB admin 'your-password'
+            # and put the result in SITE_ENV as PGADMIN_BASIC_AUTH=...
+            #
+            # Compose treats a bare $ as a variable, and bcrypt hashes are full
+            # of them, so every $ is doubled here. Without this the hash is
+            # silently mangled and the login can never succeed.
+            PGADMIN_BASIC_AUTH="$(awk -F= '/^PGADMIN_BASIC_AUTH=/{sub(/^PGADMIN_BASIC_AUTH=/,""); print}' .site_env | tail -1)"
+            if [ -n "$PGADMIN_BASIC_AUTH" ]; then
+              PGADMIN_BASIC_AUTH="$(printf '%s' "$PGADMIN_BASIC_AUTH" | sed 's/\$/$$/g')"
+              echo "PGADMIN_BASIC_AUTH=$PGADMIN_BASIC_AUTH" >> $GITHUB_ENV
+              echo "🔐 pgAdmin will sit behind HTTP Basic auth"
+            else
+              echo "⚠️  PGADMIN_BASIC_AUTH not set — pgAdmin is reachable on the public internet with only its own login form"
+            fi
           else
             echo "DB disabled — skipping pgAdmin variables"
           fi
@@ -1023,8 +1039,54 @@ jobs:
             # =========================================================
             # Shared Traefik
             # =========================================================
-            mkdir -p "$TDIR/letsencrypt"
+            mkdir -p "$TDIR/letsencrypt" "$TDIR/dynamic" "$TDIR/logs"
             [ -f "$TDIR/letsencrypt/acme.json" ] || install -m 600 /dev/null "$TDIR/letsencrypt/acme.json"
+
+            # Dynamic configuration. TLS options cannot be set with CLI flags,
+            # and middlewares defined here are available to every site without
+            # each one having to repeat the labels.
+            cat > "$TDIR/dynamic/security.yml" <<'TRAEFIK_DYNAMIC'
+            tls:
+              options:
+                default:
+                  # TLS 1.0 and 1.1 are deprecated and still negotiable by
+                  # default. Floor at 1.2 and prefer 1.3.
+                  minVersion: VersionTLS12
+                  sniStrict: false
+                  cipherSuites:
+                    - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                    - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                    - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                    - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305
+                    - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305
+
+            http:
+              middlewares:
+                # Edge rate limit for every site.
+                #
+                # The application has its own per-endpoint limits, but those
+                # live in memory: they reset on every deploy and do not span
+                # processes. This one sits in front of the app, survives app
+                # restarts, and covers routes the application never thought to
+                # limit, including plain GETs.
+                #
+                # average/burst are per client IP. Generous enough for real
+                # browsing, where one page pulls many assets, but it stops a
+                # scraper or a flood.
+                edge-ratelimit:
+                  rateLimit:
+                    average: 100
+                    period: 1m
+                    burst: 50
+
+                # Much tighter, for admin consoles.
+                admin-ratelimit:
+                  rateLimit:
+                    average: 20
+                    period: 1m
+                    burst: 10
+            TRAEFIK_DYNAMIC
 
             printf '%s\n' \
               "ACME_EMAIL=${ACME_EMAIL}" \
@@ -1038,13 +1100,33 @@ jobs:
                 image: traefik:v3.6.1
                 restart: unless-stopped
                 env_file: .env
+                security_opt:
+                  - no-new-privileges:true
+                cap_drop:
+                  - ALL
+                # Traefik binds 80 and 443, which are privileged ports.
+                cap_add:
+                  - NET_BIND_SERVICE
                 command:
                   - --providers.docker=true
                   - --providers.docker.exposedbydefault=false
+                  # Picks up dynamic/security.yml: TLS floor and the shared
+                  # rate-limit middlewares.
+                  - --providers.file.directory=/etc/traefik/dynamic
+                  - --providers.file.watch=true
                   - --entrypoints.web.address=:80
                   - --entrypoints.websecure.address=:443
                   - --entrypoints.web.http.redirections.entrypoint.to=websecure
                   - --entrypoints.web.http.redirections.entrypoint.scheme=https
+                  # Without access logs there is no way to investigate an
+                  # incident, or even to confirm one happened.
+                  - --accesslog=true
+                  - --accesslog.filepath=/var/log/traefik/access.log
+                  - --accesslog.bufferingsize=100
+                  - --log.level=INFO
+                  # Do not phone home.
+                  - --global.sendanonymoususage=false
+                  - --global.checknewversion=false
                   - --certificatesresolvers.le.acme.email=${ACME_EMAIL}
                   - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
                   - --certificatesresolvers.le.acme.dnschallenge=true
@@ -1059,6 +1141,8 @@ jobs:
                 volumes:
                   - /var/run/docker.sock:/var/run/docker.sock:ro
                   - ./letsencrypt:/letsencrypt
+                  - ./dynamic:/etc/traefik/dynamic:ro
+                  - ./logs:/var/log/traefik
                 networks:
                   - proxy
 
@@ -1174,6 +1258,21 @@ jobs:
                 echo "      - 'traefik.http.routers.${SLUG_SAFE}-pgadmin.entrypoints=websecure'"
                 echo "      - 'traefik.http.routers.${SLUG_SAFE}-pgadmin.tls.certresolver=le'"
                 echo "      - 'traefik.http.services.${SLUG_SAFE}-pgadmin.loadbalancer.server.port=8080'"
+                # pgAdmin is a database console on the public internet, guarded
+                # only by its own login form. Put the tight rate limit and the
+                # same security headers in front of it, and an optional HTTP
+                # Basic layer so the login form is not the first thing an
+                # attacker can reach.
+                echo "      - 'traefik.http.middlewares.${SLUG_SAFE}-pgadmin-sec.headers.contentTypeNosniff=true'"
+                echo "      - 'traefik.http.middlewares.${SLUG_SAFE}-pgadmin-sec.headers.customResponseHeaders.X-Frame-Options=DENY'"
+                echo "      - 'traefik.http.middlewares.${SLUG_SAFE}-pgadmin-sec.headers.customResponseHeaders.X-Robots-Tag=noindex, nofollow'"
+                if [ -n "${PGADMIN_BASIC_AUTH:-}" ]; then
+                  # htpasswd line(s), e.g. from: htpasswd -nbB admin 'secret'
+                  echo "      - 'traefik.http.middlewares.${SLUG_SAFE}-pgadmin-auth.basicauth.users=${PGADMIN_BASIC_AUTH}'"
+                  echo "      - 'traefik.http.routers.${SLUG_SAFE}-pgadmin.middlewares=${SLUG_SAFE}-pgadmin-auth,${SLUG_SAFE}-pgadmin-sec,admin-ratelimit@file'"
+                else
+                  echo "      - 'traefik.http.routers.${SLUG_SAFE}-pgadmin.middlewares=${SLUG_SAFE}-pgadmin-sec,admin-ratelimit@file'"
+                fi
                 echo
                 echo "volumes:"
                 echo "  pg_data_${SLUG_SAFE}:"
@@ -1324,13 +1423,13 @@ jobs:
                   - 'traefik.http.routers.${SLUG_SAFE}.rule=Host("${DOMAIN}") || Host("www.${DOMAIN}")'
                   - 'traefik.http.routers.${SLUG_SAFE}.entrypoints=websecure'
                   - 'traefik.http.routers.${SLUG_SAFE}.tls.certresolver=le'
-                  - 'traefik.http.routers.${SLUG_SAFE}.middlewares=${SLUG_SAFE}-sec'
+                  - 'traefik.http.routers.${SLUG_SAFE}.middlewares=${SLUG_SAFE}-sec,edge-ratelimit@file'
                   - 'traefik.http.services.${SLUG_SAFE}.loadbalancer.server.port=${PORT}'
                   - 'traefik.http.routers.${SLUG_SAFE}-adminblock.rule=(Host("${DOMAIN}") || Host("www.${DOMAIN}")) && PathPrefix("/admin")'
                   - 'traefik.http.routers.${SLUG_SAFE}-adminblock.entrypoints=websecure'
                   - 'traefik.http.routers.${SLUG_SAFE}-adminblock.tls.certresolver=le'
                   - 'traefik.http.routers.${SLUG_SAFE}-adminblock.service=${SLUG_SAFE}'
-                  - 'traefik.http.routers.${SLUG_SAFE}-adminblock.middlewares=${SLUG_SAFE}-sec,${SLUG_SAFE}-adminblock-redirect'
+                  - 'traefik.http.routers.${SLUG_SAFE}-adminblock.middlewares=${SLUG_SAFE}-sec,${SLUG_SAFE}-adminblock-redirect,edge-ratelimit@file'
                   - 'traefik.http.middlewares.${SLUG_SAFE}-adminblock-redirect.redirectregex.regex=^https?://(www\.)?${DOMAIN}/admin.*'
                   - 'traefik.http.middlewares.${SLUG_SAFE}-adminblock-redirect.redirectregex.replacement=https://www.${DOMAIN}/'
                   - 'traefik.http.middlewares.${SLUG_SAFE}-adminblock-redirect.redirectregex.permanent=true'
@@ -1691,7 +1790,7 @@ jobs:
                   - 'traefik.http.routers.${SLUG_SAFE}.rule=Host("${DOMAIN}")'
                   - 'traefik.http.routers.${SLUG_SAFE}.entrypoints=websecure'
                   - 'traefik.http.routers.${SLUG_SAFE}.tls.certresolver=le'
-                  - 'traefik.http.routers.${SLUG_SAFE}.middlewares=${SLUG_SAFE}-sec'
+                  - 'traefik.http.routers.${SLUG_SAFE}.middlewares=${SLUG_SAFE}-sec,edge-ratelimit@file'
                   - 'traefik.http.services.${SLUG_SAFE}.loadbalancer.server.port=80'
 
                   # ----------------------------
