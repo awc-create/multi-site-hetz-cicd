@@ -13,7 +13,10 @@ env:
 permissions: {}
 
 concurrency:
-  group: cicd-${{ github.event.repository.name || github.repository }}-${{ github.ref_name || github.event.client_payload.branch }}
+  # Key on the SITE being deployed. For repository_dispatch, github.event.repository
+  # and github.ref_name are this CICD repo and 'main', so the old key put every
+  # site's deploy in one group and a new dispatch cancelled another site's deploy.
+  group: cicd-${{ github.event.client_payload.repository || github.repository }}-${{ github.event.client_payload.branch || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
