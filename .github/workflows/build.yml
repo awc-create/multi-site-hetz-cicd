@@ -33,6 +33,7 @@ jobs:
       domain_pgadmin:   ${{ steps.dom.outputs.DOMAIN_PGADMIN }}
       db_mode:          ${{ steps.dbmode.outputs.DB_MODE }}
       data_volume:      ${{ steps.cfg.outputs.DATA_VOLUME }}
+      cloudflare_only:  ${{ steps.cfg.outputs.CF_ONLY }}
       sha:              ${{ steps.p.outputs.sha }}
     steps:
       - name: Security gate (dispatch auth + branch allowlist)
@@ -123,11 +124,14 @@ jobs:
             [ -n "$PGADMIN_SUB" ] && DOMAIN_PGADMIN="${PGADMIN_SUB}.${DOMAIN_PROD}"
             # Optional: container path to persist on the host at /opt/sites/<slug>/data
             DATA_VOLUME="$(get_val data_volume || true)"
+            # Optional: only accept traffic that comes through Cloudflare.
+            CF_ONLY="$(get_val cloudflare_only || true)"
             if [ -n "$DATA_VOLUME" ] && ! printf '%s' "$DATA_VOLUME" | grep -Eq '^/[A-Za-z0-9._/-]+$'; then
               echo "❌ data_volume must be an absolute container path"; exit 1
             fi
           fi
           echo "DATA_VOLUME=$DATA_VOLUME" >> $GITHUB_OUTPUT
+          echo "CF_ONLY=${CF_ONLY:-false}" >> $GITHUB_OUTPUT
           echo "SLUG=$SLUG" >> $GITHUB_OUTPUT
           echo "PORT=$PORT" >> $GITHUB_OUTPUT
           echo "DOMAIN_PROD_RAW=$DOMAIN_PROD" >> $GITHUB_OUTPUT
@@ -988,6 +992,7 @@ jobs:
           PGADMIN_PASSWORD: ${{ env.PGADMIN_PASSWORD }}
           DB_MODE: ${{ needs.detect.outputs.db_mode }}
           DATA_VOLUME: ${{ needs.detect.outputs.data_volume }}
+          CF_ONLY: ${{ needs.detect.outputs.cloudflare_only }}
         with:
           host: ${{ secrets.HZ_HOST }}
           username: ${{ secrets.HZ_USER || 'root' }}
@@ -995,7 +1000,7 @@ jobs:
           port: 22
           timeout: 60s
           command_timeout: 25m
-          envs: SLUG,PORT,DOMAIN,ADMIN_DOMAIN,PGADMIN_HOST,IMAGE_REF,SITE_ENV,GHCR_USER,GHCR_TOKEN,CF_DNS_API_TOKEN,PGADMIN_EMAIL,PGADMIN_PASSWORD,DB_MODE,DATA_VOLUME
+          envs: SLUG,PORT,DOMAIN,ADMIN_DOMAIN,PGADMIN_HOST,IMAGE_REF,SITE_ENV,GHCR_USER,GHCR_TOKEN,CF_DNS_API_TOKEN,PGADMIN_EMAIL,PGADMIN_PASSWORD,DB_MODE,DATA_VOLUME,CF_ONLY
           script: |
             set -euo pipefail
 
@@ -1087,6 +1092,65 @@ jobs:
                     period: 1m
                     burst: 10
             TRAEFIK_DYNAMIC
+
+            # ---------------------------------------------------------
+            # Cloudflare-only sites (.cicd-config.yml -> cloudflare_only: true)
+            #
+            # cloudflare-only: refuses any request that did not come from a
+            # Cloudflare edge, so nobody can skip Cloudflare's bot and DDoS
+            # protection by hitting the server IP directly, and nobody can
+            # forge the Cf-Connecting-Ip header.
+            #
+            # edge-ratelimit-cf: the same limits as edge-ratelimit, but keyed
+            # on the visitor's real IP (Cf-Connecting-Ip). Behind Cloudflare the
+            # connection IP is a Cloudflare edge shared by many visitors, so
+            # keying on it throttles real customers together.
+            #
+            # Ranges come from Cloudflare's published lists at deploy time, with
+            # a built-in copy if that fetch fails.
+            # ---------------------------------------------------------
+            CF_RANGES="$( { curl -fsS --max-time 10 https://www.cloudflare.com/ips-v4 && echo && curl -fsS --max-time 10 https://www.cloudflare.com/ips-v6; } 2>/dev/null | grep -E '^[0-9a-fA-F:.]+/[0-9]+$' || true)"
+            if [ "$(printf '%s\n' "$CF_RANGES" | grep -c /)" -lt 10 ]; then
+              echo "⚠️ Could not fetch Cloudflare IP ranges, using built-in list"
+              CF_RANGES="173.245.48.0/20
+            103.21.244.0/22
+            103.22.200.0/22
+            103.31.4.0/22
+            141.101.64.0/18
+            108.162.192.0/18
+            190.93.240.0/20
+            188.114.96.0/20
+            197.234.240.0/22
+            198.41.128.0/17
+            162.158.0.0/15
+            104.16.0.0/13
+            104.24.0.0/14
+            172.64.0.0/13
+            131.0.72.0/22
+            2400:cb00::/32
+            2606:4700::/32
+            2803:f800::/32
+            2405:b500::/32
+            2405:8100::/32
+            2a06:98c0::/29
+            2c0f:f248::/32"
+            fi
+            {
+              echo ""
+              echo "    # Generated: Cloudflare edge ranges"
+              echo "    cloudflare-only:"
+              echo "      ipAllowList:"
+              echo "        sourceRange:"
+              printf '%s\n' "$CF_RANGES" | sed -E 's/^[[:space:]]+//' | grep / | sed 's/^/          - "/; s/$/"/'
+              echo ""
+              echo "    edge-ratelimit-cf:"
+              echo "      rateLimit:"
+              echo "        average: 100"
+              echo "        period: 1m"
+              echo "        burst: 50"
+              echo "        sourceCriterion:"
+              echo "          requestHeaderName: Cf-Connecting-Ip"
+            } >> "$TDIR/dynamic/security.yml"
 
             printf '%s\n' \
               "ACME_EMAIL=${ACME_EMAIL}" \
@@ -1446,7 +1510,7 @@ jobs:
             # allowlist: img-src, connect-src and media-src already permit
             # https:, so new analytics or CDN domains usually only need adding
             # to script-src.
-            CSP="default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; frame-src 'self' https://www.youtube.com https://player.vimeo.com; img-src 'self' data: https: blob:; font-src 'self' data: https:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline' https://js.stripe.com https://client.crisp.chat https://*.crisp.chat https://www.clarity.ms https://*.clarity.ms; media-src 'self' https:; connect-src 'self' https: wss:;"
+            CSP="default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; frame-src 'self' https://www.youtube.com https://player.vimeo.com https://js.stripe.com https://hooks.stripe.com https://challenges.cloudflare.com; img-src 'self' data: https: blob:; font-src 'self' data: https:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline' https://js.stripe.com https://challenges.cloudflare.com https://client.crisp.chat https://*.crisp.chat https://www.clarity.ms https://*.clarity.ms; media-src 'self' https:; connect-src 'self' https: wss:;"
             
             CSP_ESCAPED="$(printf "%s" "$CSP" | sed "s/'/''/g")"
             sed -i "s|__CSP__|$CSP_ESCAPED|g" docker-compose.yml.tpl
@@ -1509,6 +1573,19 @@ jobs:
               apt-get update -y && apt-get install -y --no-install-recommends gettext-base
             fi
             envsubst '$IMAGE_REF $SLUG_SAFE $DOMAIN $ADMIN_DOMAIN $PORT $DB_NET' < docker-compose.yml.tpl > docker-compose.yml
+
+            # Cloudflare-only: shop and admin routers accept Cloudflare traffic
+            # only. The shop's rate limit is keyed on the visitor's real IP. The
+            # admin keeps no edge rate limit (as before): one busy admin page can
+            # fire hundreds of requests. pgAdmin is untouched.
+            if [ "${CF_ONLY:-false}" = "true" ]; then
+              echo "🛡️ cloudflare_only: locking ${SLUG_SAFE} routers to Cloudflare"
+              sed -i -E \
+                -e "/routers\.${SLUG_SAFE}(-adminblock)?\.middlewares=/ s/edge-ratelimit@file/cloudflare-only@file,edge-ratelimit-cf@file/" \
+                -e "/routers\.${SLUG_SAFE}-admin(root)?\.middlewares=/ s/\.middlewares=/.middlewares=cloudflare-only@file,/" \
+                docker-compose.yml
+              grep -n "middlewares=" docker-compose.yml | grep -v pgadmin || true
+            fi
 
             echo "----- rendered docker-compose.yml -----"
             sed -n '1,260p' docker-compose.yml
