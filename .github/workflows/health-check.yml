@@ -162,7 +162,7 @@ jobs:
 
           # Sets CODE, and DB / EMAIL to true, false or none (not checked).
           check() {
-            CODE=none; DB=none; EMAIL=none; EMAIL_ERR=""
+            CODE=none; DB=none; EMAIL=none; BACKUPS=none; EMAIL_ERR=""
             : > body.json
             if [ "$EXTERNAL" != "true" ]; then
               # No -L here: the key must not follow a redirect to another host.
@@ -172,6 +172,7 @@ jobs:
                 # Compare with null rather than using //, which treats false as missing.
                 DB="$(jq -r '.checks.db.ok | if . == null then "none" else . end' body.json)"
                 EMAIL="$(jq -r '(.checks.email // .checks.smtp).ok | if . == null then "none" else . end' body.json)"
+                BACKUPS="$(jq -r '.checks.backups.ok | if . == null then "none" else . end' body.json)"
                 EMAIL_ERR="$(jq -r '(.checks.email // .checks.smtp).error // ""' body.json | tr -cd 'A-Za-z0-9_-' | cut -c1-40)"
                 [ "$CODE" = "200" ] && [ "$DB" != "false" ] && [ "$EMAIL" != "false" ]
                 return
@@ -192,7 +193,7 @@ jobs:
           mark() { case "$1" in true) echo "✅ ok" ;; false) echo "❌ failing" ;; *) echo "– not checked" ;; esac; }
           case "$CODE" in 2??|3??|401|403|429) RESPONDING="✅ $CODE" ;; *) RESPONDING="❌ $CODE" ;; esac
           # A 503 from /api/health means the site answered and a part is broken.
-          if [ "$CODE" = "503" ] && [ "$DB$EMAIL" != "nonenone" ]; then RESPONDING="✅ yes"; fi
+          if [ "$CODE" = "503" ] && [ "$DB$EMAIL$BACKUPS" != "nonenonenone" ]; then RESPONDING="✅ yes"; fi
 
           {
             echo "## $SITE health check"
@@ -202,9 +203,16 @@ jobs:
             echo "| Site responding | $RESPONDING |"
             echo "| Database | $(mark "$DB") |"
             echo "| Email | $(mark "$EMAIL")${EMAIL_ERR:+ \`$EMAIL_ERR\`} |"
+            # Only the portfolio reports this. It speaks for every site's backups.
+            [ "$BACKUPS" = "none" ] || echo "| Nightly backups, all sites | $(mark "$BACKUPS") |"
             echo ""
             echo "Checked \`$BASE\` at $(date -u '+%Y-%m-%d %H:%M UTC')."
 
+            if [ "$BACKUPS" = "false" ]; then
+              echo ""
+              echo "At least one site has no backup from the last 2 days. The dashboard shows which."
+              echo "Run **Server maintenance** on this repo with \`backup-now\` to see why."
+            fi
             if [ "$EMAIL" = "false" ]; then
               echo ""
               echo "### What to do"

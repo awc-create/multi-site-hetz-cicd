@@ -31,3 +31,11 @@ GitHub Actions receiver for Hetzner multi-site deployments.
   - `--providers.docker.exposedbydefault=false`
   - entrypoints `web` (80) and `websecure` (443)
   - TLS resolver named `le`
+
+## Server maintenance
+`server/` holds two scripts that run on the server through cron, not on GitHub:
+- `backup.sh`, 02:15 nightly: Postgres and SQLite data to `/opt/backups`, newest 14 kept
+- `clean-disk.sh`, 03:30 nightly: old unused Docker images and build cache
+
+Pushing a change in `server/` installs it and takes a backup. The **Server maintenance**
+workflow also runs a report, a backup or a clean on demand.
