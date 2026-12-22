@@ -1187,6 +1187,25 @@ jobs:
                   - --accesslog=true
                   - --accesslog.filepath=/var/log/traefik/access.log
                   - --accesslog.bufferingsize=100
+                  # JSON, with only the fields the dashboard and an incident
+                  # need. Cookies and authorization headers are never logged.
+                  # Cf-Connecting-Ip is the visitor's address on sites behind
+                  # Cloudflare, where ClientHost is a Cloudflare edge.
+                  - --accesslog.format=json
+                  - --accesslog.fields.defaultmode=drop
+                  - --accesslog.fields.names.ClientHost=keep
+                  - --accesslog.fields.names.StartUTC=keep
+                  - --accesslog.fields.names.Duration=keep
+                  - --accesslog.fields.names.RequestHost=keep
+                  - --accesslog.fields.names.RequestMethod=keep
+                  - --accesslog.fields.names.RequestPath=keep
+                  - --accesslog.fields.names.DownstreamStatus=keep
+                  - --accesslog.fields.names.DownstreamContentSize=keep
+                  - --accesslog.fields.names.RouterName=keep
+                  - --accesslog.fields.headers.defaultmode=drop
+                  - --accesslog.fields.headers.names.User-Agent=keep
+                  - --accesslog.fields.headers.names.Referer=keep
+                  - --accesslog.fields.headers.names.Cf-Connecting-Ip=keep
                   - --log.level=INFO
                   # Do not phone home.
                   - --global.sendanonymoususage=false

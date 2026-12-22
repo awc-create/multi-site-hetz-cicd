@@ -18,9 +18,14 @@ name: Health check
 #   unhealthy → emails the recipients, opens/updates an issue HERE, fails
 #
 # ── Adding a site ──────────────────────────────────────────────────────────
-# Add one line to the matrix below. The site needs a /api/health endpoint
-# returning 200 when well and 503 when not. Sites without one can still be
-# monitored — they just report up/down rather than which dependency broke.
+# Add one entry to the matrix below, and the same site to src/data/sites.ts in
+# the portfolio repo (that feeds the dashboard). If the site answers
+# /api/health with JSON, the report says which part broke. If it doesn't, the
+# page in `fallback` (default /) is checked instead and the report says up/down.
+#
+# ── This repo is PUBLIC ────────────────────────────────────────────────────
+# Logs, run summaries and issues can be read by anyone. Provider error text can
+# name accounts and hosts, so it goes in the email only and is never printed.
 #
 # ── Secrets required on THIS repo ──────────────────────────────────────────
 #   RESEND_API_KEY     from resend.com
@@ -69,132 +74,167 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `key` is the name uppercased with '-' as '_'. It selects that site's
+        # recipient list: ALERT_RECIPIENTS__<KEY>.
         site:
           - name: essentiaagency
             key: ESSENTIAAGENCY
-            url: https://essentiaagency.co.uk/api/health
-          # - name: madaaircon
-          #   key: MADAAIRCON
-          #   url: https://madaaircon.co.uk/api/health
-          #
-          # `key` is the uppercased, hyphen-stripped repo name — the same
-          # derivation build.yml uses for SITE_ENV__*. It selects that site's
-          # recipient list: ALERT_RECIPIENTS__<KEY>.
+            url: https://essentiaagency.co.uk
+          - name: princefoods
+            key: PRINCEFOODS
+            url: https://prince-v.com
+          - name: travelwithshego
+            key: TRAVELWITHSHEGO
+            url: https://travelwithshego.com
+          - name: regiofoods
+            key: REGIOFOODS
+            url: https://regiofoods.in
+          - name: drcodezenna
+            key: DRCODEZENNA
+            url: https://drcodezenna.com
+          - name: drethelojo
+            key: DRETHELOJO
+            url: https://drethelojo.com
+            fallback: /api/healthz   # homepage is locked while in private preview
+          - name: madafmltd
+            key: MADAFMLTD
+            url: https://madafmltd.co.uk
+          - name: everything-visual
+            key: EVERYTHING_VISUAL
+            url: https://everything-visual.co.uk
+          - name: wedding
+            key: WEDDING
+            url: https://jacobandangelieincebu.com
+          - name: cake-costing
+            key: CAKE_COSTING
+            url: https://cakecosting.adaptiveworks.net
+          - name: cds-qbwc
+            key: CDS_QBWC
+            url: https://cds-qbwc.adaptiveworks.net
+          - name: portfolio
+            key: PORTFOLIO
+            url: https://adaptiveworks.net
+          # Hosted elsewhere: up/down only.
+          - name: princefoods-live
+            key: PRINCEFOODS_LIVE
+            url: https://www.prince-foods.com
+            external: true
+          - name: canadiandentalsupplies
+            key: CANADIANDENTALSUPPLIES
+            url: https://canadiandentalsupplies.ca
+            external: true
+          - name: karlus-g-tailor
+            key: KARLUS_G_TAILOR
+            url: https://karlusg-tailor.co.uk
+            external: true
+          - name: the-dream-teacher
+            key: THE_DREAM_TEACHER
+            url: https://www.thedreamteacher.co.uk
+            external: true
 
     steps:
       - name: Skip sites not requested
         id: gate
+        env:
+          WANTED: ${{ github.event.inputs.site }}
+          SITE: ${{ matrix.site.name }}
         run: |
-          WANTED="${{ github.event.inputs.site }}"
-          if [ -n "$WANTED" ] && [ "$WANTED" != "${{ matrix.site.name }}" ]; then
+          if [ -n "$WANTED" ] && [ "$WANTED" != "$SITE" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping ${{ matrix.site.name }}"
+            echo "Skipping $SITE"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Poll the health endpoint
-        if: steps.gate.outputs.run == 'true'
-        id: poll
-        env:
-          HEALTH_URL: ${{ matrix.site.url }}
-          HEALTH_CHECK_KEY: ${{ secrets.HEALTH_CHECK_KEY }}
-        run: |
-          set -uo pipefail
-
-          # Retry once — a single failed poll is more often a blip than an
-          # outage, and a monitor that cries wolf gets muted.
-          for attempt in 1 2; do
-            RAW="$(curl -sS --max-time 30 -w $'\n%{http_code}' \
-              -H "x-health-key: ${HEALTH_CHECK_KEY:-}" "$HEALTH_URL" || true)"
-            CODE="$(printf '%s' "$RAW" | tail -n1)"
-            BODY="$(printf '%s' "$RAW" | sed '$d')"
-
-            echo "attempt $attempt → HTTP ${CODE:-none}"
-            [ "$CODE" = "200" ] && break
-            [ "$attempt" = "1" ] && sleep 20
-          done
-
-          DB="$(printf '%s' "$BODY"   | jq -r '.checks.db.ok   // "unknown"' 2>/dev/null || echo unknown)"
-          SMTP="$(printf '%s' "$BODY" | jq -r '.checks.smtp.ok // "unknown"' 2>/dev/null || echo unknown)"
-          SMTP_ERR="$(printf '%s' "$BODY" | jq -r '.checks.smtp.error  // ""' 2>/dev/null || echo "")"
-          SMTP_DET="$(printf '%s' "$BODY" | jq -r '.checks.smtp.detail // ""' 2>/dev/null || echo "")"
-          DB_DET="$(printf '%s' "$BODY"   | jq -r '.checks.db.detail   // ""' 2>/dev/null || echo "")"
-
-          {
-            echo "code=${CODE:-none}"
-            echo "db=$DB"
-            echo "smtp=$SMTP"
-            echo "smtp_err=$SMTP_ERR"
-            echo "smtp_detail=$SMTP_DET"
-            echo "db_detail=$DB_DET"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build the report
+      - name: Check the site and build the report
         if: steps.gate.outputs.run == 'true'
         id: report
         env:
           SITE: ${{ matrix.site.name }}
-          HEALTH_URL: ${{ matrix.site.url }}
-          CODE: ${{ steps.poll.outputs.code }}
-          DB: ${{ steps.poll.outputs.db }}
-          SMTP: ${{ steps.poll.outputs.smtp }}
-          SMTP_ERR: ${{ steps.poll.outputs.smtp_err }}
-          SMTP_DET: ${{ steps.poll.outputs.smtp_detail }}
-          DB_DET: ${{ steps.poll.outputs.db_detail }}
+          BASE: ${{ matrix.site.url }}
+          FALLBACK: ${{ matrix.site.fallback || '/' }}
+          EXTERNAL: ${{ matrix.site.external || false }}
+          HEALTH_CHECK_KEY: ${{ secrets.HEALTH_CHECK_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
+          UA="adaptiveworks-monitor/1.0"
 
-          tick() { [ "$1" = "true" ] && echo "✅ ok" || echo "❌ failing"; }
+          # Sets CODE, and DB / EMAIL to true, false or none (not checked).
+          check() {
+            CODE=none; DB=none; EMAIL=none; EMAIL_ERR=""
+            : > body.json
+            if [ "$EXTERNAL" != "true" ]; then
+              # No -L here: the key must not follow a redirect to another host.
+              CODE="$(curl -sS --max-time 30 -A "$UA" -o body.json -w '%{http_code}' \
+                -H "x-health-key: ${HEALTH_CHECK_KEY:-}" "$BASE/api/health" 2>/dev/null)" || CODE=none
+              if jq -e '.checks' body.json >/dev/null 2>&1; then
+                # Compare with null rather than using //, which treats false as missing.
+                DB="$(jq -r '.checks.db.ok | if . == null then "none" else . end' body.json)"
+                EMAIL="$(jq -r '(.checks.email // .checks.smtp).ok | if . == null then "none" else . end' body.json)"
+                EMAIL_ERR="$(jq -r '(.checks.email // .checks.smtp).error // ""' body.json | tr -cd 'A-Za-z0-9_-' | cut -c1-40)"
+                [ "$CODE" = "200" ] && [ "$DB" != "false" ] && [ "$EMAIL" != "false" ]
+                return
+              fi
+            fi
+            : > body.json
+            CODE="$(curl -sSL --max-time 30 -A "$UA" -o /dev/null -w '%{http_code}' "$BASE$FALLBACK" 2>/dev/null)" || CODE=none
+            # 401/403/429 is bot protection answering, so the site is there.
+            case "$CODE" in 2??|3??|401|403|429) return 0 ;; *) return 1 ;; esac
+          }
+
+          # Retry once — a single failed poll is more often a blip than an
+          # outage, and a monitor that cries wolf gets muted.
+          HEALTHY=true
+          check || { echo "first attempt → HTTP $CODE, retrying"; sleep 20; check || HEALTHY=false; }
+          echo "HTTP $CODE, database $DB, email $EMAIL"
+
+          mark() { case "$1" in true) echo "✅ ok" ;; false) echo "❌ failing" ;; *) echo "– not checked" ;; esac; }
+          case "$CODE" in 2??|3??|401|403|429) RESPONDING="✅ $CODE" ;; *) RESPONDING="❌ $CODE" ;; esac
+          # A 503 from /api/health means the site answered and a part is broken.
+          if [ "$CODE" = "503" ] && [ "$DB$EMAIL" != "nonenone" ]; then RESPONDING="✅ yes"; fi
 
           {
-            echo "## $SITE — health check"
+            echo "## $SITE health check"
             echo ""
             echo "| Check | Result |"
             echo "| --- | --- |"
-            echo "| Site responding | $([ "$CODE" = "200" ] && echo '✅ 200' || echo "❌ ${CODE}") |"
-            echo "| Database | $(tick "$DB") |"
-            echo "| Email (SMTP login) | $(tick "$SMTP")${SMTP_ERR:+ \`$SMTP_ERR\`} |"
+            echo "| Site responding | $RESPONDING |"
+            echo "| Database | $(mark "$DB") |"
+            echo "| Email | $(mark "$EMAIL")${EMAIL_ERR:+ \`$EMAIL_ERR\`} |"
             echo ""
-            echo "Checked \`$HEALTH_URL\` at $(date -u '+%Y-%m-%d %H:%M UTC')."
-          } > report.md
+            echo "Checked \`$BASE\` at $(date -u '+%Y-%m-%d %H:%M UTC')."
 
-          if [ -n "$SMTP_DET" ] || [ -n "$DB_DET" ]; then
-            {
-              echo ""
-              echo "### Detail"
-              echo ""
-              [ -n "$DB_DET" ]   && echo "- **Database:** \`$DB_DET\`"
-              [ -n "$SMTP_DET" ] && echo "- **SMTP:** \`$SMTP_DET\`"
-            } >> report.md
-          fi
-
-          if [ "$SMTP" != "true" ]; then
-            {
+            if [ "$EMAIL" = "false" ]; then
               echo ""
               echo "### What to do"
               echo ""
-              if [ "$SMTP_ERR" = "EAUTH" ]; then
-                echo "\`EAUTH\` means the mail app password is wrong or has been revoked."
-                echo ""
-                echo "1. Generate a new app password on the sending account"
-                echo "2. Update \`SMTP_PASS\` inside \`SITE_ENV__$(printf '%s' "$SITE" | tr '[:lower:]-' '[:upper:]_')\` on this repo"
-                echo "3. Re-run **Trigger CI/CD Deployment** with \`override_branch: main-hetz\`"
-                echo "4. Submit a test form, then re-run this check"
-              elif [ "$SMTP_ERR" = "not-configured" ]; then
-                echo "SMTP_PASS never reached the container — check the SITE_ENV secret, then redeploy."
-              else
-                echo "SMTP failed with \`$SMTP_ERR\`. \`ETIMEDOUT\` is a blocked port rather than a credentials problem."
-              fi
-            } >> report.md
-          fi
-
-          echo "" >> report.md
-          echo "[Full run]($RUN_URL)" >> report.md
-
+              case "$EMAIL_ERR" in
+                EAUTH|invalid-key)
+                  echo "The email password or API key is wrong or has been revoked."
+                  echo ""
+                  echo "1. Create a new one with the email provider"
+                  echo "2. Update it inside this site's \`SITE_ENV__*\` secret on this repo"
+                  echo "3. Re-run **Trigger CI/CD Deployment** in the site repo with \`override_branch: main-hetz\`"
+                  echo "4. Submit a test form, then re-run this check" ;;
+                not-configured)
+                  echo "The email settings never reached the container. Check the site's \`SITE_ENV__*\` secret, then redeploy." ;;
+                *)
+                  echo "Email failed with \`${EMAIL_ERR:-unknown}\`. \`ETIMEDOUT\` is a blocked port rather than a credentials problem." ;;
+              esac
+            fi
+            echo ""
+            echo "[Full run]($RUN_URL)"
+          } > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
-          echo "healthy=$([ "$CODE" = "200" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+          # Email only: the same report plus the provider's own error text.
+          cp report.md email.md
+          DETAIL="$(jq -r '[.checks.db.detail, (.checks.email // .checks.smtp).detail] | map(select(. != null)) | .[]' body.json 2>/dev/null || true)"
+          [ -n "$DETAIL" ] && printf '\nDetail:\n%s\n' "$DETAIL" >> email.md
+          rm -f body.json
+
+          echo "healthy=$HEALTHY" >> "$GITHUB_OUTPUT"
 
       - name: Email the report
         if: steps.gate.outputs.run == 'true' && steps.report.outputs.healthy != 'true'
@@ -224,8 +264,8 @@ jobs:
           PAYLOAD="$(jq -n \
             --argjson to "$TO_JSON" \
             --arg from "$ALERT_FROM" \
-            --arg subject "🔴 $SITE: forms may not be working" \
-            --rawfile text report.md \
+            --arg subject "🔴 $SITE: health check failing" \
+            --rawfile text email.md \
             '{from: $from, to: $to, subject: $subject, text: $text}')"
 
           STATUS="$(printf '%s' "$PAYLOAD" | curl -sS -o resend.out -w '%{http_code}' \
