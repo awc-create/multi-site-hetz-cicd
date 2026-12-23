@@ -114,6 +114,9 @@ jobs:
           - name: portfolio
             key: PORTFOLIO
             url: https://adaptiveworks.net
+          - name: dermscaperoom
+            key: DERMSCAPEROOM
+            url: https://dermscaperoom.com
           # Hosted elsewhere: up/down only.
           - name: princefoods-live
             key: PRINCEFOODS_LIVE

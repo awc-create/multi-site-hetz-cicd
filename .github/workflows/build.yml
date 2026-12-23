@@ -31,6 +31,7 @@ jobs:
       domain_prod:      ${{ steps.dom.outputs.DOMAIN_PROD }}
       domain_admin:     ${{ steps.dom.outputs.DOMAIN_ADMIN }}
       domain_pgadmin:   ${{ steps.dom.outputs.DOMAIN_PGADMIN }}
+      domain_aliases:   ${{ steps.cfg.outputs.DOMAIN_ALIASES }}
       db_mode:          ${{ steps.dbmode.outputs.DB_MODE }}
       data_volume:      ${{ steps.cfg.outputs.DATA_VOLUME }}
       cloudflare_only:  ${{ steps.cfg.outputs.CF_ONLY }}
@@ -120,6 +121,14 @@ jobs:
             DOM_BLOCK="$(awk '/^domains:/{f=1;next} f && /^[^ ]/{f=0} f{print}' .cicd-config.yml)"
             DOMAIN_PROD="$(printf '%s\n' "$DOM_BLOCK" | awk '/prod:/{print $2}' | tr -d "\"'")"
             DOMAIN_ADMIN="$(printf '%s\n' "$DOM_BLOCK" | awk '/admin:/{print $2}' | tr -d "\"'")"
+            # Optional: extra hostnames served by the same site, comma or space
+            # separated, e.g. `aliases: example.co.uk, www.example.co.uk`.
+            # Each one is answered directly (no redirect), URL stays as typed.
+            DOMAIN_ALIASES="$(printf '%s\n' "$DOM_BLOCK" | awk -F'aliases:' '/aliases:/{print $2}' | tr -d "\"'[]" | tr ',' ' ' | xargs || true)"
+            for a in $DOMAIN_ALIASES; do
+              printf '%s' "$a" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
+                || { echo "❌ Bad alias hostname: $a"; exit 1; }
+            done
             PGADMIN_SUB="$(get_val pgadmin_subdomain || true)"
             [ -n "$PGADMIN_SUB" ] && DOMAIN_PGADMIN="${PGADMIN_SUB}.${DOMAIN_PROD}"
             # Optional: container path to persist on the host at /opt/sites/<slug>/data
@@ -137,6 +146,7 @@ jobs:
           echo "DOMAIN_PROD_RAW=$DOMAIN_PROD" >> $GITHUB_OUTPUT
           echo "DOMAIN_ADMIN_RAW=$DOMAIN_ADMIN" >> $GITHUB_OUTPUT
           echo "DOMAIN_PGADMIN_RAW=$DOMAIN_PGADMIN" >> $GITHUB_OUTPUT
+          echo "DOMAIN_ALIASES=${DOMAIN_ALIASES:-}" >> $GITHUB_OUTPUT
 
       - name: Detect project type
         id: detect
@@ -1829,6 +1839,7 @@ jobs:
         env:
           SLUG: ${{ needs.detect.outputs.slug }}
           DOMAIN: ${{ needs.detect.outputs.domain_prod }}
+          ALIASES: ${{ needs.detect.outputs.domain_aliases }}
           IMAGE_REF: ghcr.io/${{ github.repository_owner }}/static-${{ needs.detect.outputs.repository_name }}:${{ github.sha }}
           GHCR_USER: ${{ github.repository_owner }}
           GHCR_TOKEN: ${{ secrets.GHCR_READ_TOKEN || secrets.GITHUB_TOKEN }}
@@ -1839,7 +1850,7 @@ jobs:
           port: 22
           timeout: 60s
           command_timeout: 15m
-          envs: SLUG,DOMAIN,IMAGE_REF,GHCR_USER,GHCR_TOKEN
+          envs: SLUG,DOMAIN,ALIASES,IMAGE_REF,GHCR_USER,GHCR_TOKEN
           script: |
             set -euo pipefail
             docker network create proxy >/dev/null 2>&1 || true
@@ -1848,6 +1859,9 @@ jobs:
             fi
             SLUG_SAFE="$(printf '%s' "${SLUG}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
             SITE_DIR="/opt/sites/${SLUG_SAFE}"
+            # Root + www, like the Node sites, plus any aliases from .cicd-config.yml
+            HOST_RULE="Host(\"${DOMAIN}\") || Host(\"www.${DOMAIN}\")"
+            for a in ${ALIASES:-}; do HOST_RULE="${HOST_RULE} || Host(\"${a}\")"; done
             mkdir -p "$SITE_DIR"
             cd "$SITE_DIR"
 
@@ -1883,7 +1897,7 @@ jobs:
                   # ----------------------------
                   # HTTPS router
                   # ----------------------------
-                  - 'traefik.http.routers.${SLUG_SAFE}.rule=Host("${DOMAIN}")'
+                  - 'traefik.http.routers.${SLUG_SAFE}.rule=${HOST_RULE}'
                   - 'traefik.http.routers.${SLUG_SAFE}.entrypoints=websecure'
                   - 'traefik.http.routers.${SLUG_SAFE}.tls.certresolver=le'
                   - 'traefik.http.routers.${SLUG_SAFE}.middlewares=${SLUG_SAFE}-sec,edge-ratelimit@file'
@@ -1892,7 +1906,7 @@ jobs:
                   # ----------------------------
                   # HTTP router -> redirect to HTTPS (still applies sec middleware)
                   # ----------------------------
-                  - 'traefik.http.routers.${SLUG_SAFE}-http.rule=Host("${DOMAIN}")'
+                  - 'traefik.http.routers.${SLUG_SAFE}-http.rule=${HOST_RULE}'
                   - 'traefik.http.routers.${SLUG_SAFE}-http.entrypoints=web'
                   - 'traefik.http.routers.${SLUG_SAFE}-http.middlewares=${SLUG_SAFE}-sec,${SLUG_SAFE}-redirect'
                   - 'traefik.http.routers.${SLUG_SAFE}-http.service=${SLUG_SAFE}'
@@ -1906,11 +1920,11 @@ jobs:
                 external: true
                 name: proxy
             EOF
-            export IMAGE_REF SLUG_SAFE DOMAIN
+            export IMAGE_REF SLUG_SAFE DOMAIN HOST_RULE
             if ! command -v envsubst >/dev/null 2>&1; then
               apt-get update -y && apt-get install -y --no-install-recommends gettext-base
             fi
-            envsubst '$IMAGE_REF $SLUG_SAFE $DOMAIN' < docker-compose.yml.tpl > docker-compose.yml
+            envsubst '$IMAGE_REF $SLUG_SAFE $DOMAIN $HOST_RULE' < docker-compose.yml.tpl > docker-compose.yml
 
             echo "----- rendered docker-compose.yml -----"
             sed -n '1,260p' docker-compose.yml
