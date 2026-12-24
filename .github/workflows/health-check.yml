@@ -117,6 +117,7 @@ jobs:
           - name: dermscaperoom
             key: DERMSCAPEROOM
             url: https://dermscaperoom.com
+            fallback: /api/healthz   # homepage is locked while in private preview
           # Hosted elsewhere: up/down only.
           - name: princefoods-live
             key: PRINCEFOODS_LIVE

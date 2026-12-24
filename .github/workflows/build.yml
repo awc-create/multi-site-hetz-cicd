@@ -1798,6 +1798,14 @@ jobs:
           rm -rf out
           mkdir -p out
           cp -R static-export/. out/
+          # A site can ship its own nginx config in out/_nginx/ (nginx.conf plus
+          # any njs scripts). It goes into the image, never into the web root.
+          mkdir -p nginx-site
+          if [ -d out/_nginx ]; then
+            cp -R out/_nginx/. nginx-site/
+            rm -rf out/_nginx
+            echo "✅ Site nginx config: $(ls nginx-site | tr '\n' ' ')"
+          fi
           echo "✅ Contents of out/:"
           ls -la out | head -50
 
@@ -1808,10 +1816,17 @@ jobs:
           FROM nginx:alpine
 
           COPY out/ /usr/share/nginx/html
+          COPY nginx-site/ /etc/nginx/site/
 
           RUN adduser -D -g 'www' www \
           && chown -R www:www /usr/share/nginx/html \
-          && sed -i 's/user  nginx;/user www;/' /etc/nginx/nginx.conf
+          && if [ -f /etc/nginx/site/nginx.conf ]; then \
+               cp /etc/nginx/site/nginx.conf /etc/nginx/nginx.conf \
+               && mkdir -p /etc/nginx/njs \
+               && (cp /etc/nginx/site/*.js /etc/nginx/njs/ 2>/dev/null || true); \
+             fi \
+          && sed -i 's/user  nginx;/user www;/' /etc/nginx/nginx.conf \
+          && nginx -t
 
           EXPOSE 80
           DOCKER
@@ -1834,6 +1849,12 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/static-${{ needs.detect.outputs.repository_name }}:${{ github.sha }}
             ghcr.io/${{ github.repository_owner }}/static-${{ needs.detect.outputs.repository_name }}:latest
 
+      - name: Derive REPO_KEY (UPPERCASE, '-' -> '_')
+        id: repokey
+        run: |
+          NAME="${{ needs.detect.outputs.repository_name }}"
+          echo "KEY_UPPER=$(echo "$NAME" | tr '[:lower:]-' '[:upper:]_')" >> $GITHUB_OUTPUT
+
       - name: Deploy static container on Hetzner (HTTPS only)
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2
         env:
@@ -1843,6 +1864,8 @@ jobs:
           IMAGE_REF: ghcr.io/${{ github.repository_owner }}/static-${{ needs.detect.outputs.repository_name }}:${{ github.sha }}
           GHCR_USER: ${{ github.repository_owner }}
           GHCR_TOKEN: ${{ secrets.GHCR_READ_TOKEN || secrets.GITHUB_TOKEN }}
+          # Runtime env for the container (e.g. a site's private-preview keys)
+          SITE_ENV: ${{ secrets[format('SITE_ENV__{0}', steps.repokey.outputs.KEY_UPPER)] }}
         with:
           host: ${{ secrets.HETZNER_HOST || secrets.HZ_HOST }}
           username: ${{ secrets.HETZNER_USER || secrets.HZ_USER || 'root' }}
@@ -1850,7 +1873,7 @@ jobs:
           port: 22
           timeout: 60s
           command_timeout: 15m
-          envs: SLUG,DOMAIN,ALIASES,IMAGE_REF,GHCR_USER,GHCR_TOKEN
+          envs: SLUG,DOMAIN,ALIASES,IMAGE_REF,GHCR_USER,GHCR_TOKEN,SITE_ENV
           script: |
             set -euo pipefail
             docker network create proxy >/dev/null 2>&1 || true
@@ -1864,12 +1887,16 @@ jobs:
             for a in ${ALIASES:-}; do HOST_RULE="${HOST_RULE} || Host(\"${a}\")"; done
             mkdir -p "$SITE_DIR"
             cd "$SITE_DIR"
+            # Same SITE_ENV__* secret the build used, readable by root only
+            ( umask 077; printf "%s\n" "${SITE_ENV:-}" | sed 's/\r$//' > .env )
 
             cat > docker-compose.yml.tpl <<'EOF'
             services:
               web:
                 image: ${IMAGE_REF}
                 restart: unless-stopped
+                env_file:
+                  - .env
                 labels:
                   - 'traefik.enable=true'
                   - 'traefik.docker.network=proxy'
